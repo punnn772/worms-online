@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Worms Zone 50 Online</title>
+  <style>
+    html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#0b1020; color:#fff; font-family:system-ui,sans-serif; touch-action:none; }
+    canvas { display:block; width:100%; height:100%; }
+    #hud { position:fixed; top:12px; left:12px; right:12px; display:flex; justify-content:space-between; pointer-events:none; font-size:13px; z-index:10; }
+    .pill { background:rgba(15,23,42,.75); border:1px solid rgba(255,255,255,.15); padding:6px 12px; border-radius:999px; }
+    #boost {
+      position:fixed; right:20px; bottom:24px; width:92px; height:92px; border-radius:50%;
+      border:2.5px solid #38bdf8;
+      background:radial-gradient(circle at 35% 30%, rgba(56,189,248,.48), rgba(14,165,233,.22));
+      color:#fff; font-weight:800; font-size:13px; letter-spacing:.5px;
+      display:flex; align-items:center; justify-content:center;
+      box-shadow:0 10px 24px rgba(2,132,199,.35);
+      touch-action:none; user-select:none; cursor:pointer; z-index:20;
+      transition:transform .08s ease, background .12s ease, border-color .12s ease;
+    }
+    #boost.active {
+      transform:scale(.92); border-color:#fde047;
+      background:radial-gradient(circle at 35% 30%, rgba(250,204,21,.65), rgba(234,179,8,.3));
+    }
+    #overlay { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(2,6,23,.72); z-index:30; }
+    .card { background:#0f172a; border:1px solid rgba(255,255,255,.15); border-radius:18px; padding:22px; width:min(92vw,340px); text-align:center; }
+    input, button.play { width:100%; padding:11px; border-radius:12px; border:0; margin-top:10px; font-size:15px; box-sizing:border-box; }
+    input { background:#1e293b; color:#fff; }
+    button.play { background:#22c55e; color:#052e16; font-weight:800; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="hud">
+    <div class="pill" id="status">กำลังเชื่อมต่อ...</div>
+    <div class="pill" id="score">คะแนน: 0</div>
+  </div>
+  <button id="boost" type="button" aria-label="บูทความเร็ว">BOOST</button>
+  <div id="overlay">
+    <div class="card">
+      <h3>เข้าห้องออนไลน์ (50 ตัว)</h3>
+      <input id="name" placeholder="ชื่อของคุณ" value="Player" />
+      <button class="play" id="playBtn">เข้าเล่นทันที</button>
+    </div>
+  </div>
+<script>
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const scoreEl = document.getElementById("score");
+const overlay = document.getElementById("overlay");
+const boostBtn = document.getElementById("boost");
+
+const SKINS = [
+  ["#22c55e", "#15803d"],
+  ["#f97316", "#c2410c"],
+  ["#38bdf8", "#0369a1"],
+  ["#ec4899", "#be185d"],
+  ["#eab308", "#a16207"],
+  ["#a855f7", "#6b21a8"],
+];
+
+let state = { snakes: [], foods: [], youId: null, alive: false, humans: 0, bots: 0, cap: 50 };
+let arenaRadius = 2400;
+let angle = 0;
+let boosting = false;
+let stick = { active: false, originX: 0, originY: 0, x: 0, y: 0 };
+let sparks = [];
+
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = innerWidth * dpr;
+  canvas.height = innerHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+addEventListener("resize", resize);
+
+const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+const ws = new WebSocket(`${wsProto}//${location.host}`);
+
+ws.onopen = () => { statusEl.textContent = "เชื่อมต่อแล้ว • รอเข้าห้อง"; };
+ws.onclose = () => { statusEl.textContent = "หลุดการเชื่อมต่อ"; };
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(ev.data);
+  if (msg.type === "welcome") arenaRadius = msg.arenaRadius || 2400;
+  if (msg.type === "full") { alert("ห้อง 50 คนเต็มแล้ว"); return; }
+  if (msg.type === "state") {
+    state = msg;
+    statusEl.textContent = `ห้อง: ${msg.humans + msg.bots}/${msg.cap} (คน ${msg.humans} | บอท ${msg.bots})`;
+    const me = msg.snakes.find((s) => s.id === msg.youId);
+    scoreEl.textContent = `คะแนน: ${me ? me.score : 0}`;
+    if (!msg.alive) overlay.style.display = "flex";
+  }
+};
+
+function sendInput() {
+  if (ws.readyState === 1) {
+    ws.send(JSON.stringify({ type: "input", angle, boosting }));
+  }
+}
+setInterval(sendInput, 50);
+
+document.getElementById("playBtn").onclick = () => {
+  const name = document.getElementById("name").value || "Player";
+  ws.send(JSON.stringify({ type: "join", name, skinIndex: Math.floor(Math.random() * 6) }));
+  overlay.style.display = "none";
+};
+
+function setBoost(on) {
+  boosting = Boolean(on);
+  boostBtn.classList.toggle("active", boosting);
+  sendInput();
+}
+
+boostBtn.addEventListener("pointerdown", (e) => {
+  e.stopPropagation();
+  boostBtn.setPointerCapture?.(e.pointerId);
+  setBoost(true);
+});
+boostBtn.addEventListener("pointerup", (e) => {
+  e.stopPropagation();
+  setBoost(false);
+});
+boostBtn.addEventListener("pointercancel", () => setBoost(false));
+
+addEventListener("keydown", (e) => {
+  if (e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight") setBoost(true);
+});
+addEventListener("keyup", (e) => {
+  if (e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight") setBoost(false);
+});
+
+canvas.addEventListener("pointerdown", (e) => {
+  stick = { active: true, originX: e.clientX, originY: e.clientY, x: e.clientX, y: e.clientY };
+});
+addEventListener("pointermove", (e) => {
+  if (!stick.active) return;
+  stick.x = e.clientX; stick.y = e.clientY;
+  const dx = stick.x - stick.originX;
+  const dy = stick.y - stick.originY;
+  if (Math.hypot(dx, dy) > 8) angle = Math.atan2(dy, dx);
+});
+addEventListener("pointerup", () => { stick.active = false; });
+
+function spawnBoostSparks(x, y, ang) {
+  for (let i = 0; i < 3; i++) {
+    const spread = ang + Math.PI + (Math.random() - 0.5) * 1.1;
+    const spd = 2.5 + Math.random() * 4.5;
+    sparks.push({
+      x, y,
+      vx: Math.cos(spread) * spd,
+      vy: Math.sin(spread) * spd,
+      life: 1,
+      color: Math.random() < 0.5 ? "#fde047" : "#38bdf8",
+    });
+  }
+}
+
+function drawSparks() {
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    const p = sparks[i];
+    p.x += p.vx; p.y += p.vy; p.life -= 0.06;
+    if (p.life <= 0) { sparks.splice(i, 1); continue; }
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3.2 * p.life + 1, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawSpeedLines(me) {
+  const isBoosting = (me && me.boosting) || boosting;
+  if (!isBoosting) return;
+  const count = 26, cx = innerWidth / 2, cy = innerHeight / 2, maxR = Math.hypot(cx, cy);
+  const t = performance.now() * 0.012;
+  ctx.save();
+  ctx.strokeStyle = "rgba(253,224,71,.28)";
+  ctx.lineWidth = 2;
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2 + Math.sin(t + i) * 0.04;
+    const inner = maxR * (0.48 + ((t * 0.25 + i * 0.17) % 0.35));
+    const outer = Math.min(maxR * 1.06, inner + 75);
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * inner, cy + Math.sin(a) * inner);
+    ctx.lineTo(cx + Math.cos(a) * outer, cy + Math.sin(a) * outer);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawFruit(x, y, kind) {
+  const colors = { apple: "#ef4444", banana: "#facc15", berry: "#ec4899", orange: "#fb923c", grape: "#a855f7" };
+  ctx.fillStyle = colors[kind] || "#4ade80";
+  ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawSnake(s, isYou) {
+  const [c1, c2] = SKINS[s.skinIndex % SKINS.length];
+  const pts = s.segs || [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const [x, y] = pts[i];
+    const r = i === 0 ? 15 : Math.max(7, 14 - i * 0.14);
+    ctx.fillStyle = i % 2 === 0 ? c1 : c2;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(s.angle);
+  if (s.eatTimer > 0) {
+    ctx.strokeStyle = "#fb7185"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(14, 0); ctx.lineTo(24, 0); ctx.lineTo(29, -4); ctx.moveTo(24, 0); ctx.lineTo(29, 4); ctx.stroke();
+  }
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(6, -6, 3.5, 0, Math.PI * 2); ctx.arc(6, 6, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#000";
+  ctx.beginPath(); ctx.arc(7.5, -6, 1.7, 0, Math.PI * 2); ctx.arc(7.5, 6, 1.7, 0, Math.PI * 2); ctx.fill();
+  if (s.boosting) {
+    ctx.strokeStyle = "rgba(253,224,71,.75)";
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, 19 + Math.sin(performance.now() * 0.03) * 2.5, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.fillStyle = isYou ? "#fde047" : "#e2e8f0";
+  ctx.font = "12px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(s.name, s.x, s.y - 22);
+}
+
+function loop() {
+  ctx.fillStyle = "#0b1020";
+  ctx.fillRect(0, 0, innerWidth, innerHeight);
+
+  const me = state.snakes.find((s) => s.id === state.youId);
+  const camX = me ? me.x : 0;
+  const camY = me ? me.y : 0;
+
+  ctx.save();
+  ctx.translate(innerWidth / 2 - camX, innerHeight / 2 - camY);
+
+  ctx.strokeStyle = "rgba(56,189,248,.45)";
+  ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(0, 0, arenaRadius, 0, Math.PI * 2); ctx.stroke();
+
+  for (const f of state.foods) drawFruit(f[1], f[2], f[3]);
+  for (const s of state.snakes) {
+    drawSnake(s, s.id === state.youId);
+    if (s.boosting && Math.random() < 0.55) spawnBoostSparks(s.x, s.y, s.angle);
+  }
+  drawSparks();
+  ctx.restore();
+  drawSpeedLines(me);
+
+  if (stick.active) {
+    ctx.strokeStyle = "rgba(255,255,255,.35)";
+    ctx.beginPath(); ctx.arc(stick.originX, stick.originY, 44, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = "rgba(56,189,248,.5)";
+    ctx.beginPath(); ctx.arc(stick.x, stick.y, 18, 0, Math.PI * 2); ctx.fill();
+  }
+
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>

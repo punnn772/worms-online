@@ -1,243 +1,262 @@
-import http from "http";
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
-import { WebSocketServer } from "ws";
+const path = require('path');
+const http = require('http');
+const express = require('express');
+const WebSocket = require('ws');
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = process.env.PORT || 8080;
+const PORT = process.env.PORT || 3000;
+const MAX_PLAYERS = 30;
+const WORLD_RADIUS = 2400;
+const TICK_RATE = 20; // 20 Hz พอดีกับ Render แผนฟรี (client interpolate เอง)
+const MAX_FRUITS = 260;
+const FRUIT_TYPES = ['apple', 'berry', 'citrus', 'watermelon', 'starfruit'];
 
-const ROOM_CAP = 50; // เพดานรวม คน + บอท
-const TICK_MS = 50;  // 20 Hz
-const ARENA_RADIUS = 2400;
-const FOOD_TARGET = 360;
-const FRUITS = ["apple", "banana", "berry", "orange", "grape"];
+const app = express();
+app.use(express.static(path.join(__dirname, 'public')));
 
-const server = http.createServer((req, res) => {
-  const filePath = path.join(__dirname, "public", "index.html");
-  fs.readFile(filePath, (err, data) => {
-    if (err) {
-      res.writeHead(500);
-      res.end("Error loading game");
-      return;
-    }
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(data);
-  });
+app.get('/health', (_req, res) => {
+  res.status(200).json({ ok: true, players: clients.size });
 });
 
-const wss = new WebSocketServer({ server });
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server, perMessageDeflate: false });
 
-const humans = new Map();
-const bots = new Map();
-const foods = [];
-let nextId = 1;
-let nextFoodId = 1;
+const clients = new Map(); // id -> { ws, worm }
+const fruits = new Map();  // id -> fruit
+let nextFruitId = 1;
+let nextPlayerId = 1;
 
-function rand(min, max) {
-  return min + Math.random() * (max - min);
+function randomPoint(margin = 200) {
+  const r = Math.sqrt(Math.random()) * (WORLD_RADIUS - margin);
+  const a = Math.random() * Math.PI * 2;
+  return { x: Math.cos(a) * r, y: Math.sin(a) * r };
 }
 
-function spawnFood(x, y, value = 10, kind = null) {
-  const angle = rand(0, Math.PI * 2);
-  const r = Math.sqrt(Math.random()) * (ARENA_RADIUS - 120);
-  foods.push({
-    id: nextFoodId++,
-    x: x ?? Math.cos(angle) * r,
-    y: y ?? Math.sin(angle) * r,
-    value,
-    kind: kind || FRUITS[Math.floor(Math.random() * FRUITS.length)],
+function createFruit(x, y, type, value = 1) {
+  if (fruits.size >= MAX_FRUITS) return;
+  const id = nextFruitId++;
+  const chosenType = type || FRUIT_TYPES[Math.floor(Math.random() * FRUIT_TYPES.length)];
+  fruits.set(id, {
+    id,
+    x,
+    y,
+    type: chosenType,
+    value
   });
 }
 
-function ensureFoods() {
-  while (foods.length < FOOD_TARGET) spawnFood();
+function seedFruits() {
+  while (fruits.size < 180) {
+    const p = randomPoint(180);
+    createFruit(p.x, p.y, null, Math.random() < 0.15 ? 2 : 1);
+  }
 }
 
-function createSnake(id, name, isBot, skinIndex = 0) {
-  const angle = rand(0, Math.PI * 2);
-  const r = rand(0, 900);
-  const x = Math.cos(angle) * r;
-  const y = Math.sin(angle) * r;
+function createWorm(id, name, skin) {
+  const start = randomPoint(350);
+  const angle = Math.random() * Math.PI * 2;
   const segments = [];
-  for (let i = 0; i < 12; i++) segments.push({ x: x - i * 8, y });
+  for (let i = 0; i < 14; i++) {
+    segments.push({ x: start.x - Math.cos(angle) * i * 8, y: start.y - Math.sin(angle) * i * 8 });
+  }
   return {
     id,
-    name,
-    isBot,
-    skinIndex,
-    x,
-    y,
+    name: (name || 'Player').slice(0, 16),
+    skin: skin || 'neon_cyber',
+    x: start.x,
+    y: start.y,
     angle,
+    targetAngle: angle,
     boosting: false,
-    score: 60,
-    alive: true,
-    eatTimer: 0,
-    spawnGrace: 60,
+    stamina: 100,
+    staminaLocked: false,
+    score: 0,
+    fruitsEaten: 0,
+    eatenHistory: [],
     segments,
+    alive: true,
+    respawnAt: 0,
+    eatTongueUntil: 0,
+    regenPauseUntil: 0
   };
 }
 
-function syncBots() {
-  const desired = Math.max(0, ROOM_CAP - humans.size);
-  while (bots.size < desired) {
-    const id = `bot_${nextId++}`;
-    bots.set(id, createSnake(id, `Bot ${nextId}`, true, Math.floor(Math.random() * 6)));
-  }
-  while (bots.size > desired) {
-    const firstKey = bots.keys().next().value;
-    bots.delete(firstKey);
-  }
+function wormRadius(score) {
+  return Math.min(34, 13 + Math.sqrt(Math.max(0, score)) * 0.45);
 }
 
-function killSnake(s, dropFood = true) {
-  if (!s.alive) return;
-  s.alive = false;
-  if (dropFood) {
-    const drops = Math.min(28, Math.max(6, Math.floor(s.score / 25)));
-    for (let i = 0; i < drops; i++) {
-      const seg = s.segments[Math.floor(Math.random() * s.segments.length)] || { x: s.x, y: s.y };
-      spawnFood(seg.x + rand(-24, 24), seg.y + rand(-24, 24), 14);
-    }
+function dropFruitsOnDeath(worm) {
+  const history = worm.eatenHistory.slice(-70); // จำกัดเพื่อกัน lag บน Render ฟรี
+  const totalDrops = Math.min(75, Math.max(12, history.length));
+  for (let i = 0; i < totalDrops; i++) {
+    const seg = worm.segments[i % worm.segments.length] || { x: worm.x, y: worm.y };
+    const type = history[i % history.length] || FRUIT_TYPES[i % FRUIT_TYPES.length];
+    const jitter = 18 + Math.random() * 55;
+    const ang = Math.random() * Math.PI * 2;
+    createFruit(
+      Math.max(-WORLD_RADIUS + 80, Math.min(WORLD_RADIUS - 80, seg.x + Math.cos(ang) * jitter)),
+      Math.max(-WORLD_RADIUS + 80, Math.min(WORLD_RADIUS - 80, seg.y + Math.sin(ang) * jitter)),
+      type,
+      2
+    );
   }
 }
 
-function allSnakes() {
-  return [...humans.values(), ...bots.values()];
-}
-
-ensureFoods();
-syncBots();
-
-wss.on("connection", (ws) => {
-  if (humans.size >= ROOM_CAP) {
-    ws.send(JSON.stringify({ type: "full" }));
+wss.on('connection', (ws) => {
+  if (clients.size >= MAX_PLAYERS) {
+    ws.send(JSON.stringify({ type: 'room_full', maxPlayers: MAX_PLAYERS }));
     ws.close();
     return;
   }
 
-  const id = `p_${nextId++}`;
-  const snake = createSnake(id, "คุณ", false, 0);
-  snake.ws = ws;
-  humans.set(id, snake);
-  syncBots();
+  const id = nextPlayerId++;
+  const worm = createWorm(id, `Player ${id}`, 'neon_cyber');
+  clients.set(id, { ws, worm });
 
-  ws.send(JSON.stringify({ type: "welcome", id, roomCap: ROOM_CAP, arenaRadius: ARENA_RADIUS }));
+  ws.send(JSON.stringify({
+    type: 'welcome',
+    id,
+    maxPlayers: MAX_PLAYERS,
+    worldRadius: WORLD_RADIUS
+  }));
 
-  ws.on("message", (raw) => {
+  ws.on('message', (raw) => {
+    let msg;
     try {
-      const msg = JSON.parse(raw.toString());
-      if (msg.type === "join") {
-        if (typeof msg.name === "string" && msg.name.trim()) {
-          snake.name = msg.name.trim().slice(0, 14);
-        }
-        if (typeof msg.skinIndex === "number") snake.skinIndex = Math.abs(msg.skinIndex) % 6;
-        if (!snake.alive) {
-          const fresh = createSnake(id, snake.name, false, snake.skinIndex);
-          fresh.ws = ws;
-          humans.set(id, fresh);
-        }
-      } else if (msg.type === "input") {
-        const cur = humans.get(id);
-        if (!cur || !cur.alive) return;
-        if (typeof msg.angle === "number" && Number.isFinite(msg.angle)) cur.angle = msg.angle;
-        cur.boosting = Boolean(msg.boosting);
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+
+    const entry = clients.get(id);
+    if (!entry) return;
+    const w = entry.worm;
+
+    if (msg.type === 'join') {
+      const fresh = createWorm(id, msg.name, msg.skin);
+      entry.worm = fresh;
+      return;
+    }
+
+    if (msg.type === 'input') {
+      if (typeof msg.angle === 'number' && Number.isFinite(msg.angle)) {
+        w.targetAngle = msg.angle;
       }
-    } catch {}
+      w.boosting = Boolean(msg.boosting);
+    }
+
+    if (msg.type === 'respawn' && !w.alive) {
+      const fresh = createWorm(id, msg.name || w.name, msg.skin || w.skin);
+      entry.worm = fresh;
+    }
   });
 
-  ws.on("close", () => {
-    humans.delete(id);
-    syncBots();
+  ws.on('close', () => {
+    const entry = clients.get(id);
+    if (entry && entry.worm.alive) {
+      dropFruitsOnDeath(entry.worm);
+    }
+    clients.delete(id);
   });
 });
 
+seedFruits();
+
+const dt = 1 / TICK_RATE;
 setInterval(() => {
-  ensureFoods();
-  const snakes = allSnakes();
+  const now = Date.now();
+  const activeWorms = [];
 
-  for (const s of snakes) {
-    if (!s.alive) continue;
-    if (s.spawnGrace > 0) s.spawnGrace--;
-    if (s.eatTimer > 0) s.eatTimer--;
+  for (const { worm: w } of clients.values()) {
+    if (!w.alive) continue;
 
-    if (s.isBot) {
-      const distCenter = Math.hypot(s.x, s.y);
-      if (distCenter > ARENA_RADIUS - 220) {
-        const toCenter = Math.atan2(-s.y, -s.x);
-        s.angle += Math.sin(toCenter - s.angle) * 0.25;
-      } else {
-        let target = null;
-        let bestD = 320;
-        for (let i = 0; i < foods.length; i += 3) {
-          const f = foods[i];
-          const d = Math.hypot(f.x - s.x, f.y - s.y);
-          if (d < bestD) { bestD = d; target = f; }
-        }
-        if (target) {
-          const desired = Math.atan2(target.y - s.y, target.x - s.x);
-          s.angle += Math.sin(desired - s.angle) * 0.14;
-        } else {
-          s.angle += rand(-0.18, 0.18);
-        }
+    // หมุนมุมอย่างนุ่มนวล
+    let diff = w.targetAngle - w.angle;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    w.angle += diff * Math.min(1, 9 * dt);
+
+    // สเตมิน่า + ล็อกที่ 35%
+    const wantsBoost = w.boosting && !w.staminaLocked && w.stamina > 0.5;
+    if (wantsBoost) {
+      w.stamina = Math.max(0, w.stamina - 36 * dt);
+      w.regenPauseUntil = now + 650;
+      if (w.stamina <= 0.5) {
+        w.stamina = 0;
+        w.staminaLocked = true;
       }
-      s.boosting = Math.random() < 0.03 && s.score > 90;
+    } else if (now >= w.regenPauseUntil) {
+      w.stamina = Math.min(100, w.stamina + 20 * dt);
+      if (w.staminaLocked && w.stamina >= 35) {
+        w.staminaLocked = false;
+      }
     }
 
-    // บูทได้ตั้งแต่เริ่มต้น จนถึงคะแนน 0
-    const canBoost = s.boosting && s.score > 0;
-    const speed = canBoost ? 9.5 : 5.6;
-    if (canBoost) {
-      s.score = Math.max(0, s.score - 0.35);
-      if (s.score > 25 && Math.random() < 0.22) spawnFood(s.x, s.y, 6);
-    }
+    const speed = wantsBoost ? 330 : 195;
+    w.x += Math.cos(w.angle) * speed * dt;
+    w.y += Math.sin(w.angle) * speed * dt;
 
-    s.x += Math.cos(s.angle) * speed;
-    s.y += Math.sin(s.angle) * speed;
-
-    if (Math.hypot(s.x, s.y) > ARENA_RADIUS) {
-      killSnake(s, true);
+    // ชนขอบสนาม
+    const distFromCenter = Math.hypot(w.x, w.y);
+    if (distFromCenter > WORLD_RADIUS - 24) {
+      w.alive = false;
+      dropFruitsOnDeath(w);
       continue;
     }
 
-    const targetLen = Math.min(90, Math.max(10, Math.floor(s.score / 12)));
-    s.segments.unshift({ x: s.x, y: s.y });
-    const spacing = 7;
-    const trimmed = [{ x: s.x, y: s.y }];
-    let acc = 0;
-    for (let i = 1; i < s.segments.length && trimmed.length < targetLen; i++) {
-      const prev = trimmed[trimmed.length - 1];
-      const cur = s.segments[i];
-      acc += Math.hypot(cur.x - prev.x, cur.y - prev.y);
-      if (acc >= spacing) {
-        trimmed.push({ x: cur.x, y: cur.y });
-        acc = 0;
+    // อัปเดตปล้องตามขนาด
+    const radius = wormRadius(w.score);
+    const spacing = Math.max(7, radius * 0.58);
+    w.segments[0] = { x: w.x, y: w.y };
+    for (let i = 1; i < w.segments.length; i++) {
+      const prev = w.segments[i - 1];
+      const curr = w.segments[i];
+      const dx = prev.x - curr.x;
+      const dy = prev.y - curr.y;
+      const d = Math.hypot(dx, dy) || 0.0001;
+      if (d > spacing) {
+        curr.x = prev.x - (dx / d) * spacing;
+        curr.y = prev.y - (dy / d) * spacing;
       }
     }
-    s.segments = trimmed;
 
-    const eatRadius = 18 + Math.min(14, s.score / 140);
-    for (let i = foods.length - 1; i >= 0; i--) {
-      const f = foods[i];
-      if ((f.x - s.x) ** 2 + (f.y - s.y) ** 2 <= eatRadius * eatRadius) {
-        s.score += f.value;
-        s.eatTimer = 10;
-        foods.splice(i, 1);
+    // เก็บผลไม้
+    const eatRange = radius + 16;
+    for (const [fid, f] of fruits.entries()) {
+      const dx = f.x - w.x;
+      const dy = f.y - w.y;
+      if (dx * dx + dy * dy <= eatRange * eatRange) {
+        fruits.delete(fid);
+        w.score += f.value * 10;
+        w.fruitsEaten += f.value;
+        w.eatTongueUntil = now + 450;
+        w.eatenHistory.push(f.type);
+        if (w.eatenHistory.length > 240) w.eatenHistory.shift();
+
+        const targetLen = Math.min(180, 14 + Math.floor(w.score / 25));
+        while (w.segments.length < targetLen) {
+          const tail = w.segments[w.segments.length - 1];
+          w.segments.push({ x: tail.x, y: tail.y });
+        }
       }
     }
+
+    activeWorms.push(w);
   }
 
-  // ชนตัวอื่น + ชนตัวเองหลังคอ
-  for (const a of snakes) {
-    if (!a.alive || a.spawnGrace > 0) continue;
-    for (const b of snakes) {
-      if (!b.alive) continue;
-      const startIdx = a.id === b.id ? 6 : 1;
-      for (let i = startIdx; i < b.segments.length; i++) {
+  // ตรวจชนระหว่างผู้เล่น
+  for (const a of activeWorms) {
+    if (!a.alive) continue;
+    const ra = wormRadius(a.score) * 0.72;
+    for (const b of activeWorms) {
+      if (a.id === b.id || !b.alive) continue;
+      const rb = wormRadius(b.score) * 0.72;
+      for (let i = 2; i < b.segments.length; i += 2) {
         const seg = b.segments[i];
-        const hitDist = a.id === b.id ? 9 : 15;
-        if ((a.x - seg.x) ** 2 + (a.y - seg.y) ** 2 < hitDist * hitDist) {
-          killSnake(a, true);
+        const dx = a.x - seg.x;
+        const dy = a.y - seg.y;
+        if (dx * dx + dy * dy < (ra + rb) * (ra + rb)) {
+          a.alive = false;
+          dropFruitsOnDeath(a);
           break;
         }
       }
@@ -245,43 +264,39 @@ setInterval(() => {
     }
   }
 
-  for (const [id, b] of bots.entries()) {
-    if (!b.alive) bots.set(id, createSnake(id, b.name, true, b.skinIndex));
+  seedFruits();
+
+  const snapshot = {
+    type: 'state',
+    t: now,
+    playerCount: clients.size,
+    maxPlayers: MAX_PLAYERS,
+    worms: Array.from(clients.values()).map(({ worm: w }) => ({
+      id: w.id,
+      name: w.name,
+      skin: w.skin,
+      alive: w.alive,
+      score: w.score,
+      fruitsEaten: w.fruitsEaten,
+      stamina: Math.round(w.stamina),
+      staminaLocked: w.staminaLocked,
+      boosting: w.boosting && !w.staminaLocked && w.stamina > 0.5,
+      angle: w.angle,
+      eatTongue: now < w.eatTongueUntil,
+      radius: wormRadius(w.score),
+      segments: w.segments.filter((_, idx) => idx % 2 === 0 || idx === w.segments.length - 1)
+    })),
+    fruits: Array.from(fruits.values())
+  };
+
+  const payload = JSON.stringify(snapshot);
+  for (const { ws } of clients.values()) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(payload);
+    }
   }
-
-  const compactSnakes = snakes
-    .filter((s) => s.alive)
-    .map((s) => ({
-      id: s.id,
-      name: s.name,
-      isBot: s.isBot,
-      skinIndex: s.skinIndex,
-      x: Math.round(s.x),
-      y: Math.round(s.y),
-      angle: Number(s.angle.toFixed(2)),
-      boosting: s.boosting && s.score > 0,
-      score: Math.round(s.score),
-      eatTimer: s.eatTimer,
-      segs: s.segments.filter((_, idx) => idx % 2 === 0).map((p) => [Math.round(p.x), Math.round(p.y)]),
-    }));
-
-  const compactFoods = foods.map((f) => [f.id, Math.round(f.x), Math.round(f.y), f.kind]);
-
-  for (const [id, p] of humans.entries()) {
-    if (!p.ws || p.ws.readyState !== 1) continue;
-    p.ws.send(JSON.stringify({
-      type: "state",
-      youId: id,
-      alive: p.alive,
-      humans: humans.size,
-      bots: bots.size,
-      cap: ROOM_CAP,
-      snakes: compactSnakes,
-      foods: compactFoods,
-    }));
-  }
-}, TICK_MS);
+}, 1000 / TICK_RATE);
 
 server.listen(PORT, () => {
-  console.log(`Online Room (cap ${ROOM_CAP}) running on http://localhost:${PORT}`);
+  console.log(`worms-online listening on ${PORT}`);
 });

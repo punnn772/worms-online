@@ -1,11 +1,13 @@
 {
-  "name": "worms-zone-50-online",
+  "name": "worms-online",
   "version": "1.0.0",
-  "type": "module",
+  "private": true,
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
+    "express": "^4.21.2",
     "ws": "^8.18.0"
   }
 }
